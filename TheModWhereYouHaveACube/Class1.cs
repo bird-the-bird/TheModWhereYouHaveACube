@@ -11,10 +11,11 @@ using BepInEx.Configuration;
 using System.Globalization;
 using System.Net;
 using System.Threading;
+using System.Text.RegularExpressions;
 
 namespace MyFirstMod
 {
-    [BepInPlugin("com.Bird.png.grabcube", "Grabbable Cube", "1.1.1")]
+    [BepInPlugin("com.Bird.png.grabcube", "Grabbable Cube", "1.2.0")]
     [BepInDependency("org.legoandmars.gorillatag.utilla")]
     [ModdedGamemode]
     public class Plugin : BaseUnityPlugin
@@ -128,6 +129,36 @@ namespace MyFirstMod
             buttons.Clear();
             menuOpen = false;
             heldBy = null;
+        }
+
+        private const string HoopFolderApi =
+    "https://api.github.com/repos/bird-the-bird/TheModWhereYouHaveACube/contents/GorillaHoop?ref=master";
+
+        // Downloads every file in the GitHub folder into destFolder (skips files you already have)
+        private static void DownloadGitHubFolder(string apiUrl, string destFolder)
+        {
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+            Directory.CreateDirectory(destFolder);
+
+            using (WebClient wc = new WebClient())
+            {
+                wc.Headers.Add("User-Agent", "GrabbableCubeMod"); // GitHub's API rejects requests without one
+
+                string json = wc.DownloadString(apiUrl);
+
+                foreach (Match m in Regex.Matches(json, "\"download_url\":\\s*\"([^\"]+)\""))
+                {
+                    string url = m.Groups[1].Value.Replace("\\/", "/");
+                    string name = Path.GetFileName(Uri.UnescapeDataString(new Uri(url).AbsolutePath));
+                    string dest = Path.Combine(destFolder, name);
+
+                    if (File.Exists(dest)) continue;
+
+                    string tmp = dest + ".tmp";
+                    wc.DownloadFile(url, tmp);   // download to .tmp first so a half-finished file is never used
+                    File.Move(tmp, dest);
+                }
+            }
         }
 
         // ---------- CFG ----------
@@ -556,7 +587,7 @@ namespace MyFirstMod
             // ----- Main page -----
             pageParent = mainPage.transform;
 
-            MakeLabel("CUBE MENU", new Vector3(-0.03f, 0.15f, -0.004f));
+            MakeLabel("BIRD.png's SHAPE MENU", new Vector3(-0.03f, 0.15f, -0.004f));
             sizeLabel = MakeLabel("", new Vector3(0f, 0.09f, -0.004f));
             textureLabel = MakeLabel("", new Vector3(0f, 0.03f, -0.004f));
             shapeLabel = MakeLabel("", new Vector3(0f, -0.03f, -0.004f));
@@ -804,19 +835,9 @@ namespace MyFirstMod
             {
                 try
                 {
-                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
-                    using (WebClient wc = new WebClient())
-                    {
-                        foreach (string f in HoopFiles)
-                        {
-                            string dest = Path.Combine(folder, f);
-                            if (File.Exists(dest)) continue;
-                            string tmp = dest + ".tmp";
-                            wc.DownloadFile(baseUrl + f, tmp);
-                            File.Move(tmp, dest);
-                        }
-                    }
-                    hoopState = 2;
+                    DownloadGitHubFolder(HoopFolderApi, folder);
+                    hoopState = HoopFilesExist() ? 2 : 3;
+                    if (hoopState == 3) hoopError = "Download finished but some Hoop_* files are missing";
                 }
                 catch (Exception e)
                 {
