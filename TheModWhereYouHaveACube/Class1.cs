@@ -62,11 +62,65 @@ namespace MyFirstMod
         private class MenuButton { public GameObject go; public Renderer rend; public Action onPress; public Color baseColor; }
         private List<MenuButton> buttons = new List<MenuButton>();
 
+        private static void MoveFolder(string oldPath, string newPath)
+        {
+            try
+            {
+                if (!Directory.Exists(oldPath)) return;
+
+                if (!Directory.Exists(newPath))
+                {
+                    Directory.Move(oldPath, newPath);
+                    return;
+                }
+
+                foreach (string f in Directory.GetFiles(oldPath))
+                {
+                    string dest = Path.Combine(newPath, Path.GetFileName(f));
+                    if (!File.Exists(dest)) File.Move(f, dest);
+                }
+                Directory.Delete(oldPath, false); // only works if it's empty now
+            }
+            catch { /* not critical, the mod just uses the new folder */ }
+        }
+
 
         private void Awake()
         {
-            textureFolder = Path.Combine(Paths.PluginPath, "CubeTextures");
+            modFolder = Path.Combine(Paths.PluginPath, "Bird.pngs Shape Menu");
+            Directory.CreateDirectory(modFolder);
+
+            textureFolder = Path.Combine(modFolder, "CubeTextures");
+            hoopFolder = Path.Combine(modFolder, "GorillaHoop");
+
+            MoveFolder(Path.Combine(Paths.PluginPath, "CubeTextures"), textureFolder);
+            MoveFolder(Path.Combine(Paths.PluginPath, "CubeHoop"), hoopFolder);
+
+            // Delete copy of DLL sitting in plugins\
+            try
+            {
+                string self = System.Reflection.Assembly.GetExecutingAssembly().Location;
+                string selfDir = Path.GetFullPath(Path.GetDirectoryName(self)).TrimEnd('\\');
+                string myDir = Path.GetFullPath(modFolder).TrimEnd('\\');
+
+                if (string.Equals(selfDir, myDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    string stray = Path.Combine(Paths.PluginPath, Path.GetFileName(self));
+                    if (File.Exists(stray))
+                    {
+                        File.Delete(stray);
+                        Logger.LogInfo("Grabbable Cube: removed duplicate DLL " + stray);
+                    }
+                }
+            }
+
+            catch (Exception e)
+            {
+                Logger.LogWarning("Grabbable Cube: couldn't remove duplicate DLL: " + e.Message);
+            }
+
             Directory.CreateDirectory(textureFolder);
+            Directory.CreateDirectory(hoopFolder);
 
             // Saved as BepInEx\config\GrabbableCube.cfg
             cfg = new ConfigFile(Path.Combine(Paths.ConfigPath, "com.BIRD.png.grabcube.cfg"), true);
@@ -86,8 +140,6 @@ namespace MyFirstMod
             throwPower = Mathf.Clamp(cfgThrow.Value, 0.5f, 3f);
             grabDistance = Mathf.Clamp(cfgGrab.Value, 0.1f, 0.8f);
             hapticsOn = cfgHaptics.Value;
-            hoopFolder = Path.Combine(Paths.PluginPath, "CubeHoop");
-            Directory.CreateDirectory(hoopFolder);
 
             cfgHoop = cfg.Bind("Hoop", "Enabled", false, "Spawn the basketball hoop when you join a modded room");
             cfgHoopScale = cfg.Bind("Hoop", "Scale", 0.4f, "Hoop size multiplier (0.4 = backboard about 1.3 m wide)");
@@ -160,6 +212,8 @@ namespace MyFirstMod
                 }
             }
         }
+
+        private string modFolder;
 
         // ---------- CFG ----------
 

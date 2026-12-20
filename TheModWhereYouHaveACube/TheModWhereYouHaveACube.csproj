@@ -65,6 +65,13 @@
   <PropertyGroup>
     <GTPath>D:\SteamLibrary\steamapps\common\Gorilla Tag</GTPath>
   </PropertyGroup>
+	<PropertyGroup>
+		<PostBuildEvent>
+			if not exist "$(GTPath)\BepInEx\plugins\Bird.pngs Shape Menu" mkdir "$(GTPath)\BepInEx\plugins\Bird.pngs Shape Menu"
+			copy /Y "$(TargetPath)" "$(GTPath)\BepInEx\plugins\Bird.pngs Shape Menu\"
+			if exist "$(GTPath)\BepInEx\plugins\$(TargetFileName)" del /Q "$(GTPath)\BepInEx\plugins\$(TargetFileName)"
+		</PostBuildEvent>
+	</PropertyGroup>
   <ItemGroup>
     <Reference Include="BepInEx">
       <HintPath>$(GTPath)\BepInEx\core\BepInEx.dll</HintPath>
