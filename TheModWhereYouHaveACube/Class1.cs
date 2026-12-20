@@ -1,0 +1,733 @@
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
+using BepInEx;
+using GorillaLocomotion;
+using UnityEngine;
+using UnityEngine.XR;
+using Utilla;
+using Utilla.Attributes;
+using BepInEx.Configuration;
+
+namespace MyFirstMod
+{
+    [BepInPlugin("com.Bird.png.grabcube", "Grabbable Cube", "1.1.1")]
+    [BepInDependency("org.legoandmars.gorillatag.utilla")]
+    [ModdedGamemode]
+    public class Plugin : BaseUnityPlugin
+    {
+        private bool inModdedRoom;
+        private GameObject cube;
+        private Rigidbody cubeBody;
+        private Collider cubeCollider;
+
+        // Grab state
+        private Transform heldBy;
+        private bool rightWasGripping, leftWasGripping;
+        private Vector3 lastHandPos;
+        private Vector3 handVelocity;
+
+        private float grabDistance = 0.25f;
+        private float throwPower = 1.2f;
+        private bool hapticsOn = true;
+
+        private GameObject mainPage, settingsPage;
+        private Transform pageParent;
+        private Texture2D gearTex;
+        private TextMesh throwLabel, grabLabel, hapticLabel; // use TMPro.TextMeshPro if you switched
+
+        // Cube look settings
+        private float cubeSize = 0.15f;
+        private int shapeIndex = 0; // 0 = cube, 1 = pyramid, 2 = orb
+        private readonly string[] shapeNames = { "Cube", "Pyramid", "Orb" };
+        private Dictionary<int, Mesh> shapeMeshes = new Dictionary<int, Mesh>();
+        private TextMesh shapeLabel; // use TMPro.TextMeshPro here if you switched your labels to TMP
+        private const float MinSize = 0.05f, MaxSize = 1f, SizeStep = 0.03f;
+        private int textureIndex = -1;                 // -1 = default cyan
+        private List<string> textureFiles = new List<string>();
+        private Dictionary<string, Texture2D> textureCache = new Dictionary<string, Texture2D>();
+        private string textureFolder;
+
+        // Menu
+        private const float TextScale = 0.004f;        // raise/lower if text is too big/small
+        private GameObject menuRoot;
+        private bool menuOpen;
+        private bool yWasPressed;
+        private float pressCooldown;
+        private TextMesh sizeLabel, textureLabel;
+        private class MenuButton { public GameObject go; public Renderer rend; public Action onPress; public Color baseColor; }
+        private List<MenuButton> buttons = new List<MenuButton>();
+
+        private void Awake()
+        {
+            textureFolder = Path.Combine(Paths.PluginPath, "CubeTextures");
+            Directory.CreateDirectory(textureFolder);
+
+            // Saved as BepInEx\config\GrabbableCube.cfg
+            cfg = new ConfigFile(Path.Combine(Paths.ConfigPath, "com.BIRD.png.grabcube.cfg"), true);
+
+            cfgSize = cfg.Bind("Cube", "Size", 0.15f, "Cube size in meters");
+            cfgShape = cfg.Bind("Cube", "Shape", 0, "0 = Cube, 1 = Pyramid, 2 = Orb");
+            cfgTexture = cfg.Bind("Cube", "Texture", "", "Picture file name from CubeTextures (empty = default)");
+            cfgGravity = cfg.Bind("Cube", "Gravity", true, "Gravity on or off");
+            cfgThrow = cfg.Bind("Settings", "ThrowPower", 1.2f, "Throw strength multiplier");
+            cfgGrab = cfg.Bind("Settings", "GrabReach", 0.25f, "Grab reach in meters");
+            cfgHaptics = cfg.Bind("Settings", "Haptics", true, "Controller vibration on menu presses");
+
+            cubeSize = Mathf.Clamp(cfgSize.Value, MinSize, MaxSize);
+            shapeIndex = Mathf.Clamp(cfgShape.Value, 0, shapeNames.Length - 1);
+            currentTexture = cfgTexture.Value;
+            gravityOn = cfgGravity.Value;
+            throwPower = Mathf.Clamp(cfgThrow.Value, 0.5f, 3f);
+            grabDistance = Mathf.Clamp(cfgGrab.Value, 0.1f, 0.8f);
+            hapticsOn = cfgHaptics.Value;
+
+            Logger.LogInfo("Grabbable Cube: plugin loaded, config = " + cfg.ConfigFilePath);
+        }
+
+        [ModdedGamemodeJoin]
+        private void OnJoin(string gamemode)
+        {
+            Logger.LogInfo("Grabbable Cube: OnJoin fired, gamemode = " + gamemode);
+            inModdedRoom = true;
+            try
+            {
+                SpawnCube();
+                BuildMenu();
+                Logger.LogInfo("Grabbable Cube: menu built, buttons = " + buttons.Count);
+            }
+            catch (Exception e)
+            {
+                Logger.LogError("Grabbable Cube: setup failed: " + e);
+            }
+        }
+
+        [ModdedGamemodeLeave]
+        private void OnLeave(string gamemode)
+        {
+            inModdedRoom = false;
+            if (cube != null) Destroy(cube);
+            if (menuRoot != null) Destroy(menuRoot);
+            buttons.Clear();
+            menuOpen = false;
+            heldBy = null;
+        }
+
+        // ---------- CFG ----------
+
+        private ConfigFile cfg;
+        private ConfigEntry<float> cfgSize, cfgThrow, cfgGrab;
+        private ConfigEntry<bool> cfgGravity, cfgHaptics;
+        private ConfigEntry<int> cfgShape;
+        private ConfigEntry<string> cfgTexture;
+        private string currentTexture = ""; // file name of the chosen picture, "" = default
+
+        // ---------- Materials ----------
+
+        private Material MakeMaterial(Color color)
+        {
+            Shader shader = Shader.Find("GorillaTag/UberShader");
+            if (shader == null) shader = Shader.Find("Universal Render Pipeline/Unlit");
+            if (shader == null) shader = Shader.Find("Unlit/Color");
+            Material m = new Material(shader);
+            m.color = color;
+            return m;
+        }
+
+        // ---------- Cube ----------
+
+        private void SpawnCube()
+        {
+            if (cube != null) Destroy(cube);
+            RefreshTextureList();
+
+            cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            cube.GetComponent<Renderer>().material = MakeMaterial(Color.cyan);
+
+            cubeCollider = cube.GetComponent<Collider>();
+            cubeBody = cube.AddComponent<Rigidbody>();
+            cubeBody.mass = 0.5f;
+            ApplyShape();
+            ApplyGravity();
+
+            Transform head = GTPlayer.Instance.headCollider.transform;
+            cube.transform.position = head.position + head.forward * 0.6f;
+
+            ApplyLook();
+        }
+
+        private void ApplyLook()
+        {
+            if (cube == null) return;
+
+            cube.transform.localScale = Vector3.one * cubeSize;
+
+            Renderer rend = cube.GetComponent<Renderer>();
+
+            if (textureIndex < 0 || textureIndex >= textureFiles.Count)
+            {
+                rend.material = MakeMaterial(Color.cyan);
+                return;
+            }
+
+            Texture2D tex = LoadTexture(textureFiles[textureIndex]);
+
+            // Pick a shader that actually has a texture slot
+            string[] candidates =
+            {
+    "Unlit/Texture",
+    "Universal Render Pipeline/Unlit",
+    "Standard",
+    "Universal Render Pipeline/Lit",
+    "GorillaTag/UberShader",
+    "Sprites/Default"
+            };
+
+            Material m = null;
+            foreach (string name in candidates)
+            {
+                Shader s = Shader.Find(name);
+                if (s == null) continue;
+                Material test = new Material(s);
+                if (test.HasProperty("_MainTex") || test.HasProperty("_BaseMap"))
+                {
+                    m = test;
+                    Logger.LogInfo("Grabbable Cube: texture shader = " + name);
+                    break;
+                }
+                Destroy(test);
+            }
+
+            if (m == null)
+            {
+                Logger.LogError("Grabbable Cube: no texture-capable shader found");
+                return;
+            }
+
+            m.color = Color.white;
+            if (m.HasProperty("_MainTex")) m.SetTexture("_MainTex", tex);
+            if (m.HasProperty("_BaseMap")) m.SetTexture("_BaseMap", tex);
+            m.SetInt("_ZWrite", 1);
+            m.SetInt("_Cull", 2);          // 2 = cull back faces
+            m.renderQueue = 2000;          // opaque queue
+            rend.material = m;
+        }
+
+        private Texture2D LoadTexture(string path)
+        {
+            Texture2D tex;
+            if (textureCache.TryGetValue(path, out tex)) return tex;
+
+            tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            byte[] data = File.ReadAllBytes(path);
+
+            var method = typeof(ImageConversion).GetMethod(
+                "LoadImage", new System.Type[] { typeof(Texture2D), typeof(byte[]) });
+            object ok = method.Invoke(null, new object[] { tex, data });
+
+            Logger.LogInfo("Grabbable Cube: loaded " + Path.GetFileName(path) +
+                           " ok=" + ok + " size=" + tex.width + "x" + tex.height);
+
+            tex.wrapMode = TextureWrapMode.Clamp;
+            textureCache[path] = tex;
+            return tex;
+        }
+
+        private void RefreshTextureList()
+        {
+            textureFiles.Clear();
+            textureFiles.AddRange(Directory.GetFiles(textureFolder, "*.png"));
+            textureFiles.AddRange(Directory.GetFiles(textureFolder, "*.jpg"));
+            textureFiles.AddRange(Directory.GetFiles(textureFolder, "*.jpeg"));
+
+            textureIndex = textureFiles.FindIndex(f => Path.GetFileName(f) == currentTexture);
+        }
+
+        // ---------- Menu actions ----------
+
+        private void ChangeSize(float amount)
+        {
+            cubeSize = Mathf.Clamp(cubeSize + amount, MinSize, MaxSize);
+            ApplyLook();
+            UpdateLabels();
+        }
+        private void ChangeShape(int direction)
+        {
+            shapeIndex = (shapeIndex + direction + shapeNames.Length) % shapeNames.Length;
+            ApplyShape();
+            UpdateLabels();
+        }
+
+        private void ApplyShape()
+        {
+            if (cube == null) return;
+
+            cube.GetComponent<MeshFilter>().sharedMesh = GetShapeMesh(shapeIndex);
+
+            // Swap the collider to match the shape
+            DestroyImmediate(cube.GetComponent<Collider>());
+            if (shapeIndex == 0)
+            {
+                cubeCollider = cube.AddComponent<BoxCollider>();
+            }
+            else if (shapeIndex == 1)
+            {
+                MeshCollider mc = cube.AddComponent<MeshCollider>();
+                mc.sharedMesh = GetShapeMesh(1);
+                mc.convex = true; // required for a moving Rigidbody
+                cubeCollider = mc;
+            }
+            else
+            {
+                cubeCollider = cube.AddComponent<SphereCollider>();
+            }
+
+            // Keep trigger state correct if you change shape while holding it
+            cubeCollider.isTrigger = heldBy != null;
+        }
+
+        private Mesh GetShapeMesh(int index)
+        {
+            Mesh m;
+            if (shapeMeshes.TryGetValue(index, out m) && m != null) return m;
+
+            if (index == 0) m = GetPrimitiveMesh(PrimitiveType.Cube);
+            else if (index == 1) m = BuildPyramidMesh();
+            else m = GetPrimitiveMesh(PrimitiveType.Sphere);
+
+            shapeMeshes[index] = m;
+            return m;
+        }
+
+        private Mesh GetPrimitiveMesh(PrimitiveType type)
+        {
+            GameObject tmp = GameObject.CreatePrimitive(type);
+            Mesh m = tmp.GetComponent<MeshFilter>().sharedMesh;
+            Destroy(tmp);
+            return m;
+        }
+
+        private Mesh BuildPyramidMesh()
+        {
+            Vector3 a = new Vector3(-0.5f, -0.5f, -0.5f);
+            Vector3 b = new Vector3(0.5f, -0.5f, -0.5f);
+            Vector3 c = new Vector3(0.5f, -0.5f, 0.5f);
+            Vector3 d = new Vector3(-0.5f, -0.5f, 0.5f);
+            Vector3 t = new Vector3(0f, 0.5f, 0f);
+
+            List<Vector3> verts = new List<Vector3>();
+            List<Vector2> uvs = new List<Vector2>();
+            List<int> tris = new List<int>();
+
+            // Base (two triangles, facing down)
+            AddTri(verts, uvs, tris, a, b, c, new Vector2(0, 0), new Vector2(1, 0), new Vector2(1, 1));
+            AddTri(verts, uvs, tris, a, c, d, new Vector2(0, 0), new Vector2(1, 1), new Vector2(0, 1));
+
+            // Four sides
+            Vector2 u0 = new Vector2(0, 0), u1 = new Vector2(0.5f, 1), u2 = new Vector2(1, 0);
+            AddSide(verts, uvs, tris, a, b, t);
+            AddSide(verts, uvs, tris, b, c, t);
+            AddSide(verts, uvs, tris, c, d, t);
+            AddSide(verts, uvs, tris, d, a, t);
+
+            Mesh mesh = new Mesh();
+            mesh.name = "Pyramid";
+            mesh.SetVertices(verts);
+            mesh.SetUVs(0, uvs);
+            mesh.SetTriangles(tris, 0);
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+        private void AddSide(List<Vector3> verts, List<Vector2> uvs, List<int> tris,
+                     Vector3 a, Vector3 b, Vector3 apex)
+        {
+            const int rows = 12; // more rows = smoother stretch
+
+            for (int r = 0; r < rows; r++)
+            {
+                float v0 = (float)r / rows;
+                float v1 = (float)(r + 1) / rows;
+
+                Vector3 bl = Vector3.Lerp(a, apex, v0);
+                Vector3 br = Vector3.Lerp(b, apex, v0);
+                Vector3 tl = Vector3.Lerp(a, apex, v1);
+                Vector3 tr = Vector3.Lerp(b, apex, v1);
+
+                int i = verts.Count;
+                verts.Add(bl); verts.Add(br); verts.Add(tl); verts.Add(tr);
+                uvs.Add(new Vector2(0, v0)); uvs.Add(new Vector2(1, v0));
+                uvs.Add(new Vector2(0, v1)); uvs.Add(new Vector2(1, v1));
+
+                // bl, tl, br  and  br, tl, tr
+                tris.Add(i); tris.Add(i + 2); tris.Add(i + 1);
+                tris.Add(i + 1); tris.Add(i + 2); tris.Add(i + 3);
+            }
+        }
+        private void AddTri(List<Vector3> verts, List<Vector2> uvs, List<int> tris,
+                            Vector3 p0, Vector3 p1, Vector3 p2, Vector2 u0, Vector2 u1, Vector2 u2)
+        {
+            int i = verts.Count;
+            verts.Add(p0); verts.Add(p1); verts.Add(p2);
+            uvs.Add(u0); uvs.Add(u1); uvs.Add(u2);
+            tris.Add(i); tris.Add(i + 1); tris.Add(i + 2);
+        }
+
+        private bool gravityOn = true;
+        private TextMesh gravityLabel;
+        private void ChangeTexture(int direction)
+        {
+            RefreshTextureList();
+            textureIndex += direction;
+            if (textureIndex >= textureFiles.Count) textureIndex = -1;
+            if (textureIndex < -1) textureIndex = textureFiles.Count - 1;
+            currentTexture = textureIndex >= 0 ? Path.GetFileName(textureFiles[textureIndex]) : "";
+            ApplyLook();
+            UpdateLabels();
+        }
+        private void ToggleGravity()
+        {
+            gravityOn = !gravityOn;
+            ApplyGravity();
+            UpdateLabels();
+        }
+
+        private void ApplyGravity()
+        {
+            if (cubeBody == null) return;
+            cubeBody.useGravity = gravityOn;
+            // Light air drag when gravity is off so thrown cubes slow down instead of flying forever
+            cubeBody.linearDamping = gravityOn ? 0f : 0.5f;
+            if (gravityOn && !cubeBody.isKinematic) cubeBody.WakeUp();
+        }
+        private void ResetCube()
+        {
+            if (heldBy != null) heldBy = null;
+            SpawnCube();
+        }
+        private void ShowPage(int page)
+        {
+            mainPage.SetActive(page == 0);
+            settingsPage.SetActive(page == 1);
+            pressCooldown = 0.5f; // stops the same touch from pressing a button on the new page
+            UpdateLabels();
+        }
+
+        private void ChangeThrow(float amount)
+        {
+            throwPower = Mathf.Clamp(throwPower + amount, 0.5f, 3f);
+            UpdateLabels();
+        }
+
+        private void ChangeGrab(float amount)
+        {
+            grabDistance = Mathf.Clamp(grabDistance + amount, 0.1f, 0.8f);
+            UpdateLabels();
+        }
+
+        private void ToggleHaptics()
+        {
+            hapticsOn = !hapticsOn;
+            UpdateLabels();
+        }
+
+        private Texture2D GetGearTexture()
+        {
+            if (gearTex != null) return gearTex;
+
+            const int n = 64;
+            const int teeth = 8;
+            gearTex = new Texture2D(n, n, TextureFormat.RGBA32, false);
+            Vector2 c = new Vector2(n / 2f - 0.5f, n / 2f - 0.5f);
+
+            for (int y = 0; y < n; y++)
+            {
+                for (int x = 0; x < n; x++)
+                {
+                    Vector2 p = new Vector2(x, y) - c;
+                    float r = p.magnitude;
+                    float ang = Mathf.Atan2(p.y, p.x);
+                    float edge = Mathf.Cos(ang * teeth) > 0.1f ? 30f : 23f; // tooth or gap
+                    bool filled = r < edge && r > 9f;                        // hole in the middle
+                    gearTex.SetPixel(x, y, filled ? Color.white : new Color(0, 0, 0, 0));
+                }
+            }
+            gearTex.filterMode = FilterMode.Bilinear;
+            gearTex.Apply();
+            return gearTex;
+        }
+
+        private void UpdateLabels()
+        {
+            if (sizeLabel != null) sizeLabel.text = "Size: " + Mathf.RoundToInt(cubeSize * 100f) + " cm";
+
+            if (textureLabel != null)
+            {
+                string name = "Default";
+                if (textureIndex >= 0 && textureIndex < textureFiles.Count)
+                    name = Path.GetFileNameWithoutExtension(textureFiles[textureIndex]);
+                if (name.Length > 12) name = name.Substring(0, 12);
+                textureLabel.text = name;
+            }
+
+            if (gravityLabel != null) gravityLabel.text = "Gravity: " + (gravityOn ? "On" : "Off");
+            if (shapeLabel != null) shapeLabel.text = shapeNames[shapeIndex];
+            if (throwLabel != null) throwLabel.text = "Throw: " + throwPower.ToString("0.0") + "x";
+            if (grabLabel != null) grabLabel.text = "Reach: " + Mathf.RoundToInt(grabDistance * 100f) + " cm";
+            if (hapticLabel != null) hapticLabel.text = "Haptics: " + (hapticsOn ? "On" : "Off");
+
+            SaveSettings();
+        }
+        private void SaveSettings()
+        {
+            if (cfg == null) return;
+            cfgSize.Value = cubeSize;
+            cfgShape.Value = shapeIndex;
+            cfgTexture.Value = currentTexture;
+            cfgGravity.Value = gravityOn;
+            cfgThrow.Value = throwPower;
+            cfgGrab.Value = grabDistance;
+            cfgHaptics.Value = hapticsOn;
+        }
+
+        // ---------- Menu building ----------
+
+        private void BuildMenu()
+        {
+            if (menuRoot != null) Destroy(menuRoot);
+            buttons.Clear();
+            RefreshTextureList();
+
+            menuRoot = new GameObject("CubeMenu");
+
+            // Shared background
+            GameObject bg = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            Destroy(bg.GetComponent<Collider>());
+            bg.transform.SetParent(menuRoot.transform, false);
+            bg.transform.localScale = new Vector3(0.26f, 0.38f, 0.005f);
+            bg.transform.localPosition = new Vector3(0f, 0f, 0.008f);
+            bg.GetComponent<Renderer>().material = MakeMaterial(new Color(0.1f, 0.1f, 0.15f));
+
+            mainPage = new GameObject("MainPage");
+            mainPage.transform.SetParent(menuRoot.transform, false);
+            settingsPage = new GameObject("SettingsPage");
+            settingsPage.transform.SetParent(menuRoot.transform, false);
+
+            // ----- Main page -----
+            pageParent = mainPage.transform;
+
+            MakeLabel("CUBE MENU", new Vector3(-0.03f, 0.15f, -0.004f));
+            sizeLabel = MakeLabel("", new Vector3(0f, 0.09f, -0.004f));
+            textureLabel = MakeLabel("", new Vector3(0f, 0.03f, -0.004f));
+            shapeLabel = MakeLabel("", new Vector3(0f, -0.03f, -0.004f));
+            gravityLabel = MakeLabel("", new Vector3(-0.015f, -0.09f, -0.004f));
+            MakeLabel("Respawn", new Vector3(0f, -0.15f, -0.004f));
+
+            MakeButton("", new Vector3(0.09f, 0.15f, 0f), () => ShowPage(1), GetGearTexture());
+            MakeButton("-", new Vector3(-0.09f, 0.09f, 0f), () => ChangeSize(-SizeStep));
+            MakeButton("+", new Vector3(0.09f, 0.09f, 0f), () => ChangeSize(SizeStep));
+            MakeButton("<", new Vector3(-0.09f, 0.03f, 0f), () => ChangeTexture(-1));
+            MakeButton(">", new Vector3(0.09f, 0.03f, 0f), () => ChangeTexture(1));
+            MakeButton("<", new Vector3(-0.09f, -0.03f, 0f), () => ChangeShape(-1));
+            MakeButton(">", new Vector3(0.09f, -0.03f, 0f), () => ChangeShape(1));
+            MakeButton("G", new Vector3(0.09f, -0.09f, 0f), ToggleGravity);
+            MakeButton("R", new Vector3(0.09f, -0.15f, 0f), ResetCube);
+
+            // ----- Settings page -----
+            pageParent = settingsPage.transform;
+
+            MakeLabel("SETTINGS", new Vector3(0f, 0.15f, -0.004f));
+            throwLabel = MakeLabel("", new Vector3(0f, 0.07f, -0.004f));
+            grabLabel = MakeLabel("", new Vector3(0f, 0f, -0.004f));
+            hapticLabel = MakeLabel("", new Vector3(-0.015f, -0.07f, -0.004f));
+            MakeLabel("Back", new Vector3(0f, -0.15f, -0.004f));
+
+            MakeButton("-", new Vector3(-0.09f, 0.07f, 0f), () => ChangeThrow(-0.1f));
+            MakeButton("+", new Vector3(0.09f, 0.07f, 0f), () => ChangeThrow(0.1f));
+            MakeButton("-", new Vector3(-0.09f, 0f, 0f), () => ChangeGrab(-0.05f));
+            MakeButton("+", new Vector3(0.09f, 0f, 0f), () => ChangeGrab(0.05f));
+            MakeButton("H", new Vector3(0.09f, -0.07f, 0f), ToggleHaptics);
+            MakeButton("<", new Vector3(-0.09f, -0.15f, 0f), () => ShowPage(0));
+
+            ShowPage(0);
+            menuRoot.SetActive(false);
+        }
+
+        private TextMesh MakeLabel(string text, Vector3 localPos)
+        {
+            GameObject go = new GameObject("Label");
+            go.transform.SetParent(pageParent, false);
+            go.transform.localPosition = localPos;
+
+            TextMesh tm = go.AddComponent<TextMesh>();
+            Font font = null;
+            try { font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf"); } catch { }
+            if (font == null) { try { font = Resources.GetBuiltinResource<Font>("Arial.ttf"); } catch { } }
+            if (font != null)
+            {
+                tm.font = font;
+                go.GetComponent<MeshRenderer>().sharedMaterial = font.material;
+            }
+            tm.text = text;
+            tm.fontSize = 48;
+            tm.characterSize = TextScale;
+            tm.anchor = TextAnchor.MiddleCenter;
+            tm.alignment = TextAlignment.Center;
+            tm.color = Color.white;
+            return tm;
+        }
+
+        private void MakeButton(string label, Vector3 localPos, Action onPress, Texture2D icon = null)
+        {
+            GameObject b = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            Destroy(b.GetComponent<Collider>());
+            b.transform.SetParent(pageParent, false);
+            b.transform.localPosition = localPos;
+            b.transform.localScale = new Vector3(0.045f, 0.04f, 0.01f);
+
+            Color c = new Color(0.2f, 0.45f, 0.9f);
+            Renderer r = b.GetComponent<Renderer>();
+            r.material = MakeMaterial(c);
+
+            if (icon != null)
+            {
+                GameObject q = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                Destroy(q.GetComponent<Collider>());
+                q.transform.SetParent(pageParent, false);
+                q.transform.localPosition = localPos + new Vector3(0f, 0f, -0.008f);
+                q.transform.localScale = Vector3.one * 0.034f;
+
+                Shader s = Shader.Find("Sprites/Default");
+                Material m = s != null ? new Material(s) : MakeMaterial(Color.white);
+                m.mainTexture = icon;
+                m.color = Color.white;
+                q.GetComponent<Renderer>().material = m;
+            }
+            else
+            {
+                MakeLabel(label, localPos + new Vector3(0f, 0f, -0.008f));
+            }
+
+            buttons.Add(new MenuButton { go = b, rend = r, onPress = onPress, baseColor = c });
+        }
+
+        // ---------- Update ----------
+
+        private void Update()
+        {
+            if (!inModdedRoom) return;
+
+            Transform rightHand = GTPlayer.Instance.RightHand.controllerTransform;
+            Transform leftHand = GTPlayer.Instance.LeftHand.controllerTransform;
+
+            UpdateMenu(rightHand, leftHand);
+
+            if (cube == null) return;
+
+            bool rightGrip = ControllerInputPoller.instance.rightGrab;
+            bool leftGrip = ControllerInputPoller.instance.leftGrab;
+
+            if (heldBy == null)
+            {
+                if (rightGrip && !rightWasGripping && IsNear(rightHand))
+                    StartGrab(rightHand);
+                else if (leftGrip && !leftWasGripping && IsNear(leftHand))
+                    StartGrab(leftHand);
+            }
+            else
+            {
+                bool stillGripping = (heldBy == rightHand) ? rightGrip : leftGrip;
+
+                handVelocity = (heldBy.position - lastHandPos) / Time.deltaTime;
+                lastHandPos = heldBy.position;
+
+                if (stillGripping)
+                {
+                    cube.transform.position = heldBy.position;
+                    cube.transform.rotation = heldBy.rotation;
+                }
+                else
+                {
+                    Release();
+                }
+            }
+
+            rightWasGripping = rightGrip;
+            leftWasGripping = leftGrip;
+        }
+
+        private void UpdateMenu(Transform rightHand, Transform leftHand)
+        {
+            if (menuRoot == null) return;
+
+            // Toggle with the left Y button (secondary button)
+            bool yPressed = ControllerInputPoller.instance.leftControllerSecondaryButton;
+            if (yPressed && !yWasPressed)
+            {
+                menuOpen = !menuOpen;
+                menuRoot.SetActive(menuOpen);
+                Logger.LogInfo("Grabbable Cube: Y pressed, menuOpen = " + menuOpen);
+                if (menuOpen) { RefreshTextureList(); UpdateLabels(); }
+            }
+            yWasPressed = yPressed;
+            
+            if (!menuOpen) return;
+
+            // Float above the left hand, facing the player
+            Transform head = GTPlayer.Instance.headCollider.transform;
+            menuRoot.transform.position = leftHand.position + Vector3.up * 0.12f;
+            menuRoot.transform.rotation = Quaternion.LookRotation(menuRoot.transform.position - head.position);
+
+            pressCooldown -= Time.deltaTime;
+
+            // Poke buttons with the right hand
+            foreach (MenuButton b in buttons)
+            {
+                if (!b.go.activeInHierarchy) continue;
+                bool near = Vector3.Distance(rightHand.position, b.go.transform.position) < 0.045f;
+                b.rend.material.color = near ? Color.white : b.baseColor;
+
+                if (near && pressCooldown <= 0f)
+                {
+                    pressCooldown = 0.3f;
+                    b.onPress();
+                    if (hapticsOn) 
+                    { 
+                        InputDevice dev = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+                        dev.SendHapticImpulse(0, 0.4f, 0.1f);
+                    }
+                }
+            }
+        }
+        // ---------- Grabbing ----------
+
+        private bool IsNear(Transform hand)
+        {
+            return Vector3.Distance(hand.position, cube.transform.position) < grabDistance + cubeSize * 0.5f;
+        }
+
+        private void StartGrab(Transform hand)
+        {
+            heldBy = hand;
+            lastHandPos = hand.position;
+            handVelocity = Vector3.zero;
+            cubeBody.isKinematic = true;
+            cubeCollider.isTrigger = true;
+        }
+
+        private void Release()
+        {
+            cubeBody.isKinematic = false;
+            cubeCollider.isTrigger = false;
+            cubeBody.linearVelocity = handVelocity * throwPower;
+            heldBy = null;
+        }
+
+        private bool GetButton(XRNode node, InputFeatureUsage<bool> usage)
+        {
+            InputDevice device = InputDevices.GetDeviceAtXRNode(node);
+            bool pressed;
+            return device.TryGetFeatureValue(usage, out pressed) && pressed;
+        }
+    }
+}
