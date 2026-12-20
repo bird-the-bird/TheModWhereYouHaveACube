@@ -8,6 +8,9 @@ using UnityEngine.XR;
 using Utilla;
 using Utilla.Attributes;
 using BepInEx.Configuration;
+using System.Globalization;
+using System.Net;
+using System.Threading;
 
 namespace MyFirstMod
 {
@@ -58,6 +61,7 @@ namespace MyFirstMod
         private class MenuButton { public GameObject go; public Renderer rend; public Action onPress; public Color baseColor; }
         private List<MenuButton> buttons = new List<MenuButton>();
 
+
         private void Awake()
         {
             textureFolder = Path.Combine(Paths.PluginPath, "CubeTextures");
@@ -81,6 +85,17 @@ namespace MyFirstMod
             throwPower = Mathf.Clamp(cfgThrow.Value, 0.5f, 3f);
             grabDistance = Mathf.Clamp(cfgGrab.Value, 0.1f, 0.8f);
             hapticsOn = cfgHaptics.Value;
+            hoopFolder = Path.Combine(Paths.PluginPath, "CubeHoop");
+            Directory.CreateDirectory(hoopFolder);
+
+            cfgHoop = cfg.Bind("Hoop", "Enabled", false, "Spawn the basketball hoop when you join a modded room");
+            cfgHoopScale = cfg.Bind("Hoop", "Scale", 0.4f, "Hoop size multiplier (0.4 = backboard about 1.3 m wide)");
+            cfgHoopUrl = cfg.Bind("Hoop", "DownloadUrl", "https://raw.githubusercontent.com/bird-the-bird/TheModWhereYouHaveACube/main/GorillaHoop/",
+                                    "Folder URL that contains the six Hoop_* files");
+
+            hoopOn = cfgHoop.Value;
+            hoopScale = Mathf.Clamp(cfgHoopScale.Value, 0.1f, 2f);
+            hoopUrl = cfgHoopUrl.Value;
 
             Logger.LogInfo("Grabbable Cube: plugin loaded, config = " + cfg.ConfigFilePath);
         }
@@ -92,6 +107,7 @@ namespace MyFirstMod
             inModdedRoom = true;
             try
             {
+                if (hoopOn) EnsureHoopFiles();
                 SpawnCube();
                 BuildMenu();
                 Logger.LogInfo("Grabbable Cube: menu built, buttons = " + buttons.Count);
@@ -105,6 +121,7 @@ namespace MyFirstMod
         [ModdedGamemodeLeave]
         private void OnLeave(string gamemode)
         {
+            DestroyHoop();
             inModdedRoom = false;
             if (cube != null) Destroy(cube);
             if (menuRoot != null) Destroy(menuRoot);
@@ -133,6 +150,27 @@ namespace MyFirstMod
             m.color = color;
             return m;
         }
+        // Hoop
+        private bool hoopOn;
+        private GameObject hoop;
+        private Renderer[] hoopRenderers;
+        private Transform hoopHeldBy;
+        private Vector3 hoopGrabOffset;
+        private float hoopYawOffset;
+        private bool hoopRightWas, hoopLeftWas;
+        private float hoopScale = 0.4f;
+        private string hoopFolder, hoopUrl, hoopError;
+        private volatile int hoopState;   // 0 idle, 1 downloading, 2 ready, 3 failed
+        private TextMesh hoopLabel;
+        private ConfigEntry<bool> cfgHoop;
+        private ConfigEntry<float> cfgHoopScale;
+        private ConfigEntry<string> cfgHoopUrl;
+        private static readonly string[] HoopFiles =
+        {
+    "Hoop_Back.obj", "Hoop_Back.png",
+    "Hoop_Rim.obj",  "Hoop_Rim.png",
+    "Hoop_Net.obj",  "Hoop_Net.png"
+        };
 
         // ---------- Cube ----------
 
@@ -147,6 +185,7 @@ namespace MyFirstMod
             cubeCollider = cube.GetComponent<Collider>();
             cubeBody = cube.AddComponent<Rigidbody>();
             cubeBody.mass = 0.5f;
+            cubeBody.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
             ApplyShape();
             ApplyGravity();
 
@@ -475,7 +514,7 @@ namespace MyFirstMod
             if (throwLabel != null) throwLabel.text = "Throw: " + throwPower.ToString("0.0") + "x";
             if (grabLabel != null) grabLabel.text = "Reach: " + Mathf.RoundToInt(grabDistance * 100f) + " cm";
             if (hapticLabel != null) hapticLabel.text = "Haptics: " + (hapticsOn ? "On" : "Off");
-
+            if (hoopLabel != null) hoopLabel.text = HoopStatus(); 
             SaveSettings();
         }
         private void SaveSettings()
@@ -488,6 +527,7 @@ namespace MyFirstMod
             cfgThrow.Value = throwPower;
             cfgGrab.Value = grabDistance;
             cfgHaptics.Value = hapticsOn;
+            cfgHoop.Value = hoopOn;                             
         }
 
         // ---------- Menu building ----------
@@ -537,16 +577,18 @@ namespace MyFirstMod
             pageParent = settingsPage.transform;
 
             MakeLabel("SETTINGS", new Vector3(0f, 0.15f, -0.004f));
-            throwLabel = MakeLabel("", new Vector3(0f, 0.07f, -0.004f));
-            grabLabel = MakeLabel("", new Vector3(0f, 0f, -0.004f));
-            hapticLabel = MakeLabel("", new Vector3(-0.015f, -0.07f, -0.004f));
+            throwLabel = MakeLabel("", new Vector3(0f, 0.10f, -0.004f));
+            grabLabel = MakeLabel("", new Vector3(0f, 0.04f, -0.004f));
+            hapticLabel = MakeLabel("", new Vector3(-0.015f, -0.02f, -0.004f));
+            hoopLabel = MakeLabel("", new Vector3(-0.015f, -0.08f, -0.004f));
             MakeLabel("Back", new Vector3(0f, -0.15f, -0.004f));
 
-            MakeButton("-", new Vector3(-0.09f, 0.07f, 0f), () => ChangeThrow(-0.1f));
-            MakeButton("+", new Vector3(0.09f, 0.07f, 0f), () => ChangeThrow(0.1f));
-            MakeButton("-", new Vector3(-0.09f, 0f, 0f), () => ChangeGrab(-0.05f));
-            MakeButton("+", new Vector3(0.09f, 0f, 0f), () => ChangeGrab(0.05f));
-            MakeButton("H", new Vector3(0.09f, -0.07f, 0f), ToggleHaptics);
+            MakeButton("-", new Vector3(-0.09f, 0.10f, 0f), () => ChangeThrow(-0.1f));
+            MakeButton("+", new Vector3(0.09f, 0.10f, 0f), () => ChangeThrow(0.1f));
+            MakeButton("-", new Vector3(-0.09f, 0.04f, 0f), () => ChangeGrab(-0.05f));
+            MakeButton("+", new Vector3(0.09f, 0.04f, 0f), () => ChangeGrab(0.05f));
+            MakeButton("H", new Vector3(0.09f, -0.02f, 0f), ToggleHaptics);
+            MakeButton("O", new Vector3(0.09f, -0.08f, 0f), ToggleHoop);
             MakeButton("<", new Vector3(-0.09f, -0.15f, 0f), () => ShowPage(0));
 
             ShowPage(0);
@@ -621,6 +663,7 @@ namespace MyFirstMod
             Transform leftHand = GTPlayer.Instance.LeftHand.controllerTransform;
 
             UpdateMenu(rightHand, leftHand);
+            UpdateHoop(rightHand, leftHand);
 
             if (cube == null) return;
 
@@ -698,6 +741,283 @@ namespace MyFirstMod
                     }
                 }
             }
+        }
+        // ---------- Hoop ----------
+
+        private string HoopStatus()
+        {
+            if (!hoopOn) return "Hoop: Off";
+            if (hoopState == 1) return "Hoop: Loading";
+            if (hoopState == 3) return "Hoop: Error";
+            return "Hoop: On";
+        }
+
+        private void ToggleHoop()
+        {
+            hoopOn = !hoopOn;
+            if (hoopOn)
+            {
+                if (hoopState == 3) hoopState = 0;   // allow a retry
+                EnsureHoopFiles();
+            }
+            else
+            {
+                DestroyHoop();
+            }
+            UpdateLabels();
+        }
+
+        private void DestroyHoop()
+        {
+            if (hoop != null) Destroy(hoop);
+            hoop = null;
+            hoopRenderers = null;
+            hoopHeldBy = null;
+        }
+
+        private bool HoopFilesExist()
+        {
+            foreach (string f in HoopFiles)
+                if (!File.Exists(Path.Combine(hoopFolder, f))) return false;
+            return true;
+        }
+
+        private void EnsureHoopFiles()
+        {
+            if (hoopState == 1 || hoopState == 2) return;
+
+            if (HoopFilesExist()) { hoopState = 2; return; }
+
+            if (hoopUrl.Contains("YOUR_NAME"))
+            {
+                hoopError = "Set DownloadUrl in the config file (or copy the Hoop_* files into " + hoopFolder + ")";
+                hoopState = 3;
+                return;
+            }
+
+            hoopState = 1;
+            string baseUrl = hoopUrl.EndsWith("/") ? hoopUrl : hoopUrl + "/";
+            string folder = hoopFolder;
+
+            // Download on a background thread so the game doesn't freeze
+            Thread t = new Thread(() =>
+            {
+                try
+                {
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+                    using (WebClient wc = new WebClient())
+                    {
+                        foreach (string f in HoopFiles)
+                        {
+                            string dest = Path.Combine(folder, f);
+                            if (File.Exists(dest)) continue;
+                            string tmp = dest + ".tmp";
+                            wc.DownloadFile(baseUrl + f, tmp);
+                            File.Move(tmp, dest);
+                        }
+                    }
+                    hoopState = 2;
+                }
+                catch (Exception e)
+                {
+                    hoopError = e.Message;
+                    hoopState = 3;
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private Mesh LoadObj(string path)
+        {
+            CultureInfo ci = CultureInfo.InvariantCulture;
+            List<Vector3> pos = new List<Vector3>();
+            List<Vector2> tc = new List<Vector2>();
+            List<Vector3> verts = new List<Vector3>();
+            List<Vector2> uvs = new List<Vector2>();
+            List<int> tris = new List<int>();
+
+            foreach (string line in File.ReadAllLines(path))
+            {
+                if (line.StartsWith("v "))
+                {
+                    string[] p = line.Split(' ');
+                    pos.Add(new Vector3(float.Parse(p[1], ci), float.Parse(p[2], ci), float.Parse(p[3], ci)));
+                }
+                else if (line.StartsWith("vt "))
+                {
+                    string[] p = line.Split(' ');
+                    tc.Add(new Vector2(float.Parse(p[1], ci), float.Parse(p[2], ci)));
+                }
+                else if (line.StartsWith("f "))
+                {
+                    string[] p = line.Split(' ');
+                    for (int k = 1; k <= 3; k++)
+                    {
+                        string[] c = p[k].Split('/');
+                        verts.Add(pos[int.Parse(c[0]) - 1]);
+                        uvs.Add(tc[int.Parse(c[1]) - 1]);
+                        tris.Add(verts.Count - 1);
+                    }
+                }
+            }
+
+            // Add every triangle again, reversed, so the hoop is visible from both sides
+            int n = tris.Count;
+            for (int i = 0; i < n; i += 3)
+            {
+                tris.Add(tris[i]); tris.Add(tris[i + 2]); tris.Add(tris[i + 1]);
+            }
+
+            Mesh mesh = new Mesh();
+            mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+            mesh.SetVertices(verts);
+            mesh.SetUVs(0, uvs);
+            mesh.SetTriangles(tris, 0);
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+
+        private Material MakeTexturedMaterial(Texture2D tex, bool transparent)
+        {
+            string[] candidates = transparent
+                ? new[] { "Sprites/Default", "Unlit/Transparent", "Universal Render Pipeline/Unlit" }
+                : new[] { "Unlit/Texture", "Universal Render Pipeline/Unlit", "Standard", "Sprites/Default" };
+
+            foreach (string name in candidates)
+            {
+                Shader s = Shader.Find(name);
+                if (s == null) continue;
+                Material m = new Material(s);
+                if (m.HasProperty("_MainTex") || m.HasProperty("_BaseMap"))
+                {
+                    m.color = Color.white;
+                    if (m.HasProperty("_MainTex")) m.SetTexture("_MainTex", tex);
+                    if (m.HasProperty("_BaseMap")) m.SetTexture("_BaseMap", tex);
+                    return m;
+                }
+                Destroy(m);
+            }
+            return MakeMaterial(Color.white);
+        }
+
+        private GameObject MakeHoopPart(string part, bool transparent)
+        {
+            GameObject go = new GameObject(part);
+            go.transform.SetParent(hoop.transform, false);
+            go.AddComponent<MeshFilter>().sharedMesh = LoadObj(Path.Combine(hoopFolder, "Hoop_" + part + ".obj"));
+            Texture2D tex = LoadTexture(Path.Combine(hoopFolder, "Hoop_" + part + ".png"));
+            go.AddComponent<MeshRenderer>().sharedMaterial = MakeTexturedMaterial(tex, transparent);
+            return go;
+        }
+
+        private void BuildHoop()
+        {
+            DestroyHoop();
+
+            hoop = new GameObject("GrabbableHoop");
+            hoop.transform.localScale = Vector3.one * hoopScale;
+
+            GameObject back = MakeHoopPart("Back", false);
+            GameObject rim = MakeHoopPart("Rim", false);
+            MakeHoopPart("Net", true);   // visual only, no collider
+
+            // Collision: backboard (box) and rim (mesh). Rim is non-convex on purpose so the ball can fall through the ring.
+            Mesh backMesh = back.GetComponent<MeshFilter>().sharedMesh;
+            BoxCollider box = back.AddComponent<BoxCollider>();
+            box.center = backMesh.bounds.center;
+            box.size = backMesh.bounds.size;
+
+            MeshCollider mc = rim.AddComponent<MeshCollider>();
+            mc.sharedMesh = rim.GetComponent<MeshFilter>().sharedMesh;
+
+            hoopRenderers = hoop.GetComponentsInChildren<Renderer>();
+
+            // Spawn in front of you with the rim near head height, facing you
+            Transform head = GTPlayer.Instance.headCollider.transform;
+            Vector3 flat = Vector3.ProjectOnPlane(head.forward, Vector3.up);
+            flat = flat.sqrMagnitude < 0.001f ? Vector3.forward : flat.normalized;
+            hoop.transform.position = head.position + flat * 1.8f + Vector3.down * 0.2f;
+            hoop.transform.rotation = Quaternion.LookRotation(-flat);
+
+            Logger.LogInfo("Grabbable Cube: hoop built");
+        }
+
+        private bool CanGrabHoop(Transform hand)
+        {
+            // The cube wins if your hand is on it
+            if (cube != null && (heldBy != null || IsNear(hand))) return false;
+
+            float sqr = grabDistance * grabDistance;
+            foreach (Renderer r in hoopRenderers)
+                if (r.bounds.SqrDistance(hand.position) < sqr) return true;
+            return false;
+        }
+
+        private void UpdateHoop(Transform rightHand, Transform leftHand)
+        {
+            if (hoopLabel != null)
+            {
+                string s = HoopStatus();
+                if (hoopLabel.text != s) hoopLabel.text = s;
+            }
+
+            if (!hoopOn) return;
+
+            // Log download errors on the main thread
+            if (hoopState == 3 && hoopError != null)
+            {
+                Logger.LogError("Grabbable Cube: hoop download failed: " + hoopError);
+                hoopError = null;
+            }
+
+            if (hoop == null)
+            {
+                if (hoopState == 2)
+                {
+                    try { BuildHoop(); }
+                    catch (Exception e)
+                    {
+                        Logger.LogError("Grabbable Cube: hoop build failed: " + e);
+                        hoopOn = false;
+                        DestroyHoop();
+                    }
+                }
+                return;
+            }
+
+            bool rg = ControllerInputPoller.instance.rightGrab;
+            bool lg = ControllerInputPoller.instance.leftGrab;
+
+            if (hoopHeldBy == null)
+            {
+                if (rg && !hoopRightWas && CanGrabHoop(rightHand)) StartHoopGrab(rightHand);
+                else if (lg && !hoopLeftWas && CanGrabHoop(leftHand)) StartHoopGrab(leftHand);
+            }
+            else
+            {
+                bool still = (hoopHeldBy == rightHand) ? rg : lg;
+                if (still)
+                {
+                    hoop.transform.position = hoopHeldBy.TransformPoint(hoopGrabOffset);
+                    hoop.transform.rotation = Quaternion.Euler(0f, hoopHeldBy.eulerAngles.y + hoopYawOffset, 0f);
+                }
+                else
+                {
+                    hoopHeldBy = null;   // let go: the hoop just stays where it is
+                }
+            }
+
+            hoopRightWas = rg;
+            hoopLeftWas = lg;
+        }
+
+        private void StartHoopGrab(Transform hand)
+        {
+            hoopHeldBy = hand;
+            hoopGrabOffset = hand.InverseTransformPoint(hoop.transform.position);
+            hoopYawOffset = hoop.transform.eulerAngles.y - hand.eulerAngles.y;
         }
         // ---------- Grabbing ----------
 
