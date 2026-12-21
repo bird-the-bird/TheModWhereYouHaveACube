@@ -15,7 +15,7 @@ using System.Text.RegularExpressions;
 
 namespace MyFirstMod
 {
-    [BepInPlugin("com.Bird.png.grabcube", "Grabbable Cube", "1.2.0")]
+    [BepInPlugin("com.BirdTehBird.grabcube", "Grabbable Cube", "1.3.0")]
     [BepInDependency("org.legoandmars.gorillatag.utilla")]
     [ModdedGamemode]
     public class Plugin : BaseUnityPlugin
